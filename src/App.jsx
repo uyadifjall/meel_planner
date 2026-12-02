@@ -39,6 +39,42 @@ function resolveTagDefs(saved, recipes) {
   return defs
 }
 
+// ── 献立のメニュー：登録済みレシピから選ぶか、自由に入力する（例：鮭を焼く） ──
+// value: { recipeId, freeText }。freeText が文字列なら自由入力の状態（材料が無いので買い物リストには入らない）
+const FREE_OPTION = "__free__"
+function isFreeMenu(e) { return typeof e?.freeText === "string" }
+function hasMenu(e) { return !!e?.recipeId || !!(isFreeMenu(e) && e.freeText.trim()) }
+function MenuPicker({ value, recipes, onChange, placeholder = "── レシピを選択 ──", bento = false, style }) {
+  const inputRef = useRef(null)
+  const free = isFreeMenu(value)
+  useEffect(() => { if (free && !value.freeText) inputRef.current?.focus() }, [free]) // eslint-disable-line react-hooks/exhaustive-deps
+  if (free) {
+    return (
+      <div style={{ display: "flex", gap: 6, flex: 1, minWidth: 0, ...style }}>
+        <input ref={inputRef} value={value.freeText} onChange={e => onChange({ recipeId: null, freeText: e.target.value })}
+          placeholder={bento ? "自由に入力（例：ミニトマト）" : "自由に入力（例：鮭を焼く）"} maxLength={40}
+          style={{ flex: 1, minWidth: 0, fontSize: 13, padding: "7px 10px" }} />
+        <button type="button" className="btn-icon" title="レシピから選ぶ" aria-label="レシピから選ぶ" style={{ fontSize: 14, flexShrink: 0 }}
+          onClick={() => onChange({ recipeId: null, freeText: undefined })}>↩</button>
+      </div>
+    )
+  }
+  const label = r => `${r.name}${getTags(r).length ? `（${getTags(r).join("・")}）` : ""}`
+  return (
+    <select value={value.recipeId || ""} style={{ flex: 1, minWidth: 0, fontSize: 13, padding: "7px 10px", ...style }}
+      onChange={e => onChange(e.target.value === FREE_OPTION ? { recipeId: null, freeText: "" } : { recipeId: e.target.value ? Number(e.target.value) : null, freeText: undefined })}>
+      <option value="">{placeholder}</option>
+      <option value={FREE_OPTION}>✏️ 自由に入力（{bento ? "例：ミニトマト" : "例：鮭を焼く"}）</option>
+      {bento ? <>
+        {recipes.filter(r => getTags(r).includes(BENTO_TAG)).map(r => <option key={r.id} value={r.id}>{r.name}</option>)}
+        <optgroup label="── その他のレシピ ──">
+          {recipes.filter(r => !getTags(r).includes(BENTO_TAG)).map(r => <option key={r.id} value={r.id}>{label(r)}</option>)}
+        </optgroup>
+      </> : recipes.map(r => <option key={r.id} value={r.id}>{label(r)}</option>)}
+    </select>
+  )
+}
+
 // 「└ レシピ名 量」の内訳。使うレシピが1つなら量は合計と同じなので名前だけ出す
 // 複数レシピのときは折りたたみ（レシピ名を1行で出し、タップで量つきの内訳を開く）
 // ※単位が混ざる食材（g と 枚 など）の内訳は、買い物リスト側で常に表示している
@@ -366,12 +402,14 @@ function buildEntriesFromHistory(week, recipes) {
     let date
     if (m.date) date = addDays(m.date, shift)
     else { cursor = addDays(cursor, 1); date = cursor }
+    if (m.isFree && !m.skip) return { id: baseId + i, date, recipeId: null, freeText: m.name, portion: m.portion || 1, skip: false }
     const r = m.skip ? null : findRecipe(m)
     if (!m.skip && !r && m.name && m.name !== "未設定") missing.push(m.name)
     return { id: baseId + i, date, recipeId: r ? r.id : null, portion: m.portion || 1, skip: !!m.skip }
   })
   const bentoEntries = []
   bentoMenus.forEach((m, i) => {
+    if (m.isFree) { bentoEntries.push({ id: baseId + planMenus.length + i, recipeId: null, freeText: m.name, portion: m.portion || 1, note: m.note || "" }); return }
     const r = findRecipe(m)
     if (!r) { if (m.name && m.name !== "不明") missing.push(m.name); return }
     bentoEntries.push({ id: baseId + planMenus.length + i, recipeId: r.id, portion: m.portion || 1, note: m.note || "" })
@@ -1274,10 +1312,12 @@ export default function App() {
   const confirmPlan = () => {
     const planMenus = sortedEntries.map(e => {
       const r = recipes.find(r => r.id === e.recipeId)
-      return { date: e.date, name: e.skip ? "（外食・スキップ）" : r ? r.name : "未設定", recipeId: !e.skip && r ? r.id : null, portion: e.portion, skip: e.skip }
+      const free = !e.skip && !r && isFreeMenu(e) && e.freeText.trim()
+      return { date: e.date, name: e.skip ? "（外食・スキップ）" : r ? r.name : free ? e.freeText.trim() : "未設定", recipeId: !e.skip && r ? r.id : null, ...(free ? { isFree: true } : {}), portion: e.portion, skip: e.skip }
     })
-    const bentoMenus = bentoEntries.filter(e => e.recipeId).map(e => {
+    const bentoMenus = bentoEntries.filter(hasMenu).map(e => {
       const r = recipes.find(r => r.id === e.recipeId)
+      if (!r && isFreeMenu(e)) return { name: e.freeText.trim(), recipeId: null, isFree: true, portion: e.portion, isBento: true, note: e.note }
       return { name: r ? r.name : "不明", recipeId: r ? r.id : null, portion: e.portion, isBento: true, note: e.note }
     })
     const allMenus = [...planMenus, ...bentoMenus]
@@ -1435,17 +1475,13 @@ export default function App() {
               {bentoEntries.map(entry => (
                 <div key={entry.id} style={{ padding: "10px 14px", borderBottom: "1px solid #e8ddf8" }}>
                   <div style={{ display: "flex", gap: 8, marginBottom: 6 }}>
-                    <select value={entry.recipeId || ""} onChange={e => updateBentoEntry(entry.id, { recipeId: e.target.value ? Number(e.target.value) : null })} style={{ flex: 1, fontSize: 13, padding: "6px 10px" }}>
-                      <option value="">── お弁当メニューを選択 ──</option>
-                      {recipes.filter(r => getTags(r).includes(BENTO_TAG)).map(r => <option key={r.id} value={r.id}>{r.name}</option>)}
-                      <optgroup label="── その他のレシピ ──">
-                        {recipes.filter(r => !getTags(r).includes(BENTO_TAG)).map(r => <option key={r.id} value={r.id}>{r.name}{getTags(r).length ? `（${getTags(r).join("・")}）` : ""}</option>)}
-                      </optgroup>
-                    </select>
+                    <MenuPicker bento value={entry} recipes={recipes} placeholder="── お弁当メニューを選択 ──" style={{ padding: "6px 10px" }}
+                      onChange={v => updateBentoEntry(entry.id, v)} />
                     <button className="btn-icon" style={{ color: "#c0391b" }} onClick={() => removeBentoEntry(entry.id)}>✕</button>
                   </div>
-                  {entry.recipeId && (
+                  {hasMenu(entry) && (
                     <div style={{ display: "flex", gap: 8, alignItems: "center", flexWrap: "wrap" }}>
+                      {entry.recipeId && <>
                       <select className="portion-select" value={entry.portion} onChange={e => updateBentoEntry(entry.id, { portion: Number(e.target.value) })}>
                         <option value={0.5}>0.5回分（1人前）</option>
                         <option value={1}>1回分（2人前）</option>
@@ -1456,6 +1492,7 @@ export default function App() {
                         <option value={4}>4回分（8人前）</option>
                       </select>
                       <button className="btn btn-ghost btn-sm" style={{ fontSize: 12, whiteSpace: "nowrap", color: "#5a3fa8" }} onClick={() => setDetailRecipe(recipes.find(r => r.id === entry.recipeId))}>レシピ確認 →</button>
+                      </>}
                       <input placeholder="メモ（例：月〜水用）" value={entry.note || ""} onChange={e => updateBentoEntry(entry.id, { note: e.target.value })} style={{ flex: "1 0 100%", fontSize: 12, padding: "6px 10px" }} />
                     </div>
                   )}
@@ -1529,10 +1566,7 @@ export default function App() {
                                 {group.entries.length > 1 && (
                                   <span style={{ fontSize: 11, color: "#2e5d4e", fontWeight: 700, minWidth: 20 }}>{mIdx + 1}.</span>
                                 )}
-                                <select value={entry.recipeId || ""} onChange={e => updateEntry(entry.id, { recipeId: e.target.value ? Number(e.target.value) : null })} style={{ flex: 1, fontSize: 13, padding: "7px 10px" }}>
-                                  <option value="">── レシピを選択 ──</option>
-                                  {recipes.map(r => <option key={r.id} value={r.id}>{r.name}{getTags(r).length ? `（${getTags(r).join("・")}）` : ""}</option>)}
-                                </select>
+                                <MenuPicker value={entry} recipes={recipes} onChange={v => updateEntry(entry.id, v)} />
                                 {group.entries.length > 1 && (
                                   <button className="btn-icon" style={{ color: "#c0391b", fontSize: 14 }} onClick={() => removeEntry(entry.id)}>✕</button>
                                 )}
@@ -1568,7 +1602,7 @@ export default function App() {
               })
             })()}
 
-            {(planEntries.some(e => !e.skip && e.recipeId) || bentoEntries.some(e => e.recipeId)) && (
+            {(planEntries.some(e => !e.skip && hasMenu(e)) || bentoEntries.some(hasMenu)) && (
               <div style={{ marginTop: 16, display: "flex", gap: 10 }}>
                 <button className="btn btn-outline" style={{ flex: 1, whiteSpace: "nowrap", padding: "10px 6px", minWidth: 0 }} onClick={() => setScreen("seasoning")}>調味料チェック →</button>
                 <button className="btn btn-outline" style={{ flex: 1, borderColor: "#e8a000", color: "#8a6000", whiteSpace: "nowrap", padding: "10px 6px", minWidth: 0 }} onClick={() => setShowConfirmPlan(true)}>🗓 買い物を締める</button>
@@ -1615,7 +1649,7 @@ export default function App() {
                   <div style={{ fontSize: 11, color: "#66776d", display: "flex", alignItems: "center" }}>
                     <span className={`sync-dot ${syncStatus === "live" ? "" : syncStatus === "polling" ? "poll" : "off"}`} />{syncStatus === "live" ? "リアルタイム同期中" : syncStatus === "polling" ? "30秒ごとに同期中" : "接続中..."}
                   </div>
-                  {(planEntries.some(e => !e.skip && e.recipeId) || bentoEntries.some(e => e.recipeId)) && (
+                  {(planEntries.some(e => !e.skip && hasMenu(e)) || bentoEntries.some(hasMenu)) && (
                     <button className="btn btn-outline btn-sm" style={{ fontSize: 12, borderColor: "#e8a000", color: "#8a6000" }} onClick={() => setShowConfirmPlan(true)}>🗓 買い物を締める</button>
                   )}
                 </div>
@@ -1955,13 +1989,13 @@ export default function App() {
             </div>
             <div style={{ background: "#eef3ec", borderRadius: 12, padding: "12px 16px", marginBottom: 20 }}>
               <div style={{ fontSize: 12, color: "#66776d", marginBottom: 6, fontWeight: 700 }}>保存される献立</div>
-              {sortedEntries.filter(e => !e.skip && e.recipeId).slice(0, 4).map((e, i) => {
+              {sortedEntries.filter(e => !e.skip && hasMenu(e)).slice(0, 4).map((e, i) => {
                 const r = recipes.find(r => r.id === e.recipeId)
-                return <div key={i} style={{ fontSize: 13, color: "#2e5d4e", marginBottom: 2 }}>・{e.date ? formatDateLabel(e.date) : ""} {r?.name}</div>
+                return <div key={i} style={{ fontSize: 13, color: "#2e5d4e", marginBottom: 2 }}>・{e.date ? formatDateLabel(e.date) : ""} {r?.name || e.freeText}</div>
               })}
-              {bentoEntries.filter(e => e.recipeId).slice(0, 2).map((e, i) => {
+              {bentoEntries.filter(hasMenu).slice(0, 2).map((e, i) => {
                 const r = recipes.find(r => r.id === e.recipeId)
-                return <div key={i} style={{ fontSize: 13, color: "#4a2fa0", marginBottom: 2 }}>🍱 {r?.name}（お弁当）</div>
+                return <div key={i} style={{ fontSize: 13, color: "#4a2fa0", marginBottom: 2 }}>🍱 {r?.name || e.freeText}（お弁当）</div>
               })}
             </div>
             <div style={{ display: "flex", gap: 10 }}>
@@ -2022,13 +2056,15 @@ function HistoryEditSheet({ historyItem, recipes, onSave, onClose }) {
           <div key={i} style={{ background: "#f3f1ea", borderRadius: 10, padding: "10px 12px", marginBottom: 8 }}>
             <div style={{ fontSize: 12, color: "#66776d", marginBottom: 6 }}>{m.isBento ? "🍱 お弁当" : m.date ? formatDateLabel(m.date) : `${i+1}日目`}</div>
             {!m.skip
-              ? <select value={recipes.find(r => r.name === m.name)?.id || ""} onChange={e => {
-                  const r = recipes.find(r => r.id === Number(e.target.value))
-                  updateMenu(i, { name: r ? r.name : m.name })
-                }} style={{ fontSize: 13, padding: "7px 10px" }}>
-                  <option value="">── 選択 ──</option>
-                  {recipes.map(r => <option key={r.id} value={r.id}>{r.name}</option>)}
-                </select>
+              ? <div style={{ display: "flex" }}>
+                  <MenuPicker bento={!!m.isBento} recipes={recipes} placeholder="── 選択 ──"
+                    value={m.isFree ? { recipeId: null, freeText: m.name } : { recipeId: m.recipeId || recipes.find(r => r.name === m.name)?.id || null }}
+                    onChange={v => {
+                      if (isFreeMenu(v)) { updateMenu(i, { name: v.freeText, recipeId: null, isFree: true }); return }
+                      const r = recipes.find(r => r.id === v.recipeId)
+                      updateMenu(i, r ? { name: r.name, recipeId: r.id, isFree: false } : { isFree: false })
+                    }} />
+                </div>
               : <div style={{ fontSize: 13, color: "#a9b4ad" }}>外食・スキップ</div>}
           </div>
         ))}
